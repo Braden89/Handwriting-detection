@@ -1,87 +1,69 @@
 from __future__ import annotations
 
+import gzip
 import json
+import struct
 from pathlib import Path
 
-import kagglehub
 import numpy as np
-import pandas as pd
 import torch
-from PIL import Image
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.model_selection import train_test_split
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 
-DATASET_NAME = "landlord/handwriting-recognition"
+DATASET_ROOT = Path("gzip")
+DATASET_NAME = "EMNIST Letters"
 ALPHABET = [chr(code) for code in range(ord("A"), ord("Z") + 1)]
-LETTER_TO_INDEX = {letter: index for index, letter in enumerate(ALPHABET)}
-IMAGE_SIZE = 32
+IMAGE_SIZE = 28
+VALIDATION_FRACTION = 0.1
 
 
-def resolve_dataset_root() -> Path:
-    cached_root = (
-        Path.home()
-        / ".cache"
-        / "kagglehub"
-        / "datasets"
-        / "landlord"
-        / "handwriting-recognition"
-        / "versions"
-        / "1"
-    )
-    if cached_root.exists():
-        return cached_root
+def read_idx_images(path: Path) -> np.ndarray:
+    with gzip.open(path, "rb") as handle:
+        magic, count, rows, cols = struct.unpack(">IIII", handle.read(16))
+        if magic != 2051:
+            raise ValueError(f"Unexpected image file magic number {magic} in {path}")
+        buffer = handle.read()
 
-    return Path(kagglehub.dataset_download(DATASET_NAME))
+    images = np.frombuffer(buffer, dtype=np.uint8)
+    return images.reshape(count, rows, cols)
 
 
-def load_labels(csv_path: Path) -> pd.DataFrame:
-    frame = pd.read_csv(csv_path)
-    frame["IDENTITY"] = frame["IDENTITY"].astype(str).str.strip()
-    frame["LETTER"] = frame["IDENTITY"].str[0].str.upper()
-    frame = frame[frame["LETTER"].isin(ALPHABET)].copy()
-    return frame[["FILENAME", "IDENTITY", "LETTER"]]
+def read_idx_labels(path: Path) -> np.ndarray:
+    with gzip.open(path, "rb") as handle:
+        magic, count = struct.unpack(">II", handle.read(8))
+        if magic != 2049:
+            raise ValueError(f"Unexpected label file magic number {magic} in {path}")
+        buffer = handle.read()
+
+    labels = np.frombuffer(buffer, dtype=np.uint8)
+    if len(labels) != count:
+        raise ValueError(f"Label count mismatch in {path}: expected {count}, found {len(labels)}")
+    return labels
 
 
-def sample_per_class(frame: pd.DataFrame, max_per_class: int, random_state: int) -> pd.DataFrame:
-    sampled_groups: list[pd.DataFrame] = []
+def load_emnist_letters(split: str) -> tuple[np.ndarray, np.ndarray]:
+    images_path = DATASET_ROOT / f"emnist-letters-{split}-images-idx3-ubyte.gz"
+    labels_path = DATASET_ROOT / f"emnist-letters-{split}-labels-idx1-ubyte.gz"
 
-    for _, group in frame.groupby("LETTER"):
-        sampled_groups.append(
-            group.sample(n=min(len(group), max_per_class), random_state=random_state)
+    images = read_idx_images(images_path).astype(np.float32) / 255.0
+    labels = read_idx_labels(labels_path).astype(np.int64) - 1
+
+    if images.shape[0] != labels.shape[0]:
+        raise ValueError(
+            f"Image and label counts do not match for {split}: "
+            f"{images.shape[0]} images vs {labels.shape[0]} labels"
         )
 
-    return pd.concat(sampled_groups, ignore_index=True)
+    return images, labels
 
 
-def preprocess_image(image_path: Path) -> np.ndarray:
-    image = Image.open(image_path).convert("L")
-    width, height = image.size
-
-    # The first character is usually on the left side of the handwritten name image.
-    cropped = image.crop((0, 0, max(1, int(width * 0.45)), height))
-    resized = cropped.resize((IMAGE_SIZE, IMAGE_SIZE))
-    array = np.asarray(resized, dtype=np.float32) / 255.0
-
-    # Invert colors so pen strokes are high values on a dark background.
-    return 1.0 - array
-
-
-def build_dataset(frame: pd.DataFrame, image_dir: Path) -> tuple[torch.Tensor, torch.Tensor]:
-    images: list[np.ndarray] = []
-    labels: list[int] = []
-
-    for row in frame.itertuples(index=False):
-        image_path = image_dir / row.FILENAME
-        if not image_path.exists():
-            continue
-        images.append(preprocess_image(image_path))
-        labels.append(LETTER_TO_INDEX[row.LETTER])
-
-    x_tensor = torch.tensor(np.stack(images), dtype=torch.float32).unsqueeze(1)
+def to_tensor_dataset(images: np.ndarray, labels: np.ndarray) -> TensorDataset:
+    x_tensor = torch.tensor(images, dtype=torch.float32).unsqueeze(1)
     y_tensor = torch.tensor(labels, dtype=torch.long)
-    return x_tensor, y_tensor
+    return TensorDataset(x_tensor, y_tensor)
 
 
 class LetterCNN(nn.Module):
@@ -96,19 +78,18 @@ class LetterCNN(nn.Module):
             nn.MaxPool2d(2),
             nn.Conv2d(32, 64, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.AdaptiveAvgPool2d((4, 4)),
+            nn.AdaptiveAvgPool2d((3, 3)),
         )
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Linear(64 * 4 * 4, 128),
+            nn.Linear(64 * 3 * 3, 128),
             nn.ReLU(),
             nn.Dropout(0.3),
             nn.Linear(128, num_classes),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.features(x)
-        return self.classifier(x)
+        return self.classifier(self.features(x))
 
 
 def evaluate(
@@ -123,14 +104,12 @@ def evaluate(
             batch_inputs = batch_inputs.to(device)
             batch_targets = batch_targets.to(device)
             logits = model(batch_inputs)
-            batch_predictions = logits.argmax(dim=1)
-            predictions.append(batch_predictions.cpu())
+            predictions.append(logits.argmax(dim=1).cpu())
             targets.append(batch_targets.cpu())
 
     y_true = torch.cat(targets).numpy()
     y_pred = torch.cat(predictions).numpy()
-    accuracy = float(accuracy_score(y_true, y_pred))
-    return accuracy, y_true, y_pred
+    return float(accuracy_score(y_true, y_pred)), y_true, y_pred
 
 
 def train_model(
@@ -138,7 +117,7 @@ def train_model(
     train_loader: DataLoader,
     validation_loader: DataLoader,
     device: torch.device,
-    epochs: int = 8,
+    epochs: int = 5,
 ) -> tuple[nn.Module, float]:
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
@@ -171,7 +150,9 @@ def train_model(
 
         if validation_accuracy > best_validation_accuracy:
             best_validation_accuracy = validation_accuracy
-            best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+            best_state = {
+                key: value.detach().cpu().clone() for key, value in model.state_dict().items()
+            }
 
     if best_state is not None:
         model.load_state_dict(best_state)
@@ -181,26 +162,27 @@ def train_model(
 
 def main() -> None:
     torch.manual_seed(42)
-    dataset_root = resolve_dataset_root()
+    np.random.seed(42)
+
     device = torch.device("cpu")
+    train_images, train_labels = load_emnist_letters("train")
+    test_images, test_labels = load_emnist_letters("test")
 
-    train_frame = load_labels(dataset_root / "written_name_train_v2.csv")
-    validation_frame = load_labels(dataset_root / "written_name_validation_v2.csv")
-    test_frame = load_labels(dataset_root / "written_name_test_v2.csv")
-
-    train_frame = sample_per_class(train_frame, max_per_class=700, random_state=42)
-    validation_frame = sample_per_class(validation_frame, max_per_class=150, random_state=42)
-    test_frame = sample_per_class(test_frame, max_per_class=150, random_state=42)
-
-    x_train, y_train = build_dataset(train_frame, dataset_root / "train_v2" / "train")
-    x_validation, y_validation = build_dataset(
-        validation_frame, dataset_root / "validation_v2" / "validation"
+    train_images, validation_images, train_labels, validation_labels = train_test_split(
+        train_images,
+        train_labels,
+        test_size=VALIDATION_FRACTION,
+        random_state=42,
+        stratify=train_labels,
     )
-    x_test, y_test = build_dataset(test_frame, dataset_root / "test_v2" / "test")
 
-    train_loader = DataLoader(TensorDataset(x_train, y_train), batch_size=64, shuffle=True)
-    validation_loader = DataLoader(TensorDataset(x_validation, y_validation), batch_size=128)
-    test_loader = DataLoader(TensorDataset(x_test, y_test), batch_size=128)
+    train_loader = DataLoader(
+        to_tensor_dataset(train_images, train_labels), batch_size=256, shuffle=True
+    )
+    validation_loader = DataLoader(
+        to_tensor_dataset(validation_images, validation_labels), batch_size=512
+    )
+    test_loader = DataLoader(to_tensor_dataset(test_images, test_labels), batch_size=512)
 
     model = LetterCNN(num_classes=len(ALPHABET)).to(device)
     model, validation_accuracy = train_model(model, train_loader, validation_loader, device)
@@ -211,17 +193,16 @@ def main() -> None:
 
     results = {
         "dataset": DATASET_NAME,
-        "task": "first-letter classification from handwritten names",
+        "task": "isolated handwritten letter classification",
         "model": "small_pytorch_cnn",
         "note": (
-            "This dataset contains handwritten names rather than isolated letters. "
-            "The model uses the first letter of each label as the target and crops "
-            "the left side of each image to focus on the initial character."
+            "This run uses the local EMNIST Letters split stored in MNIST-style gzip IDX files. "
+            "The original training split was partitioned into stratified training and validation sets."
         ),
-        "dataset_root": str(dataset_root),
-        "train_samples": int(len(y_train)),
-        "validation_samples": int(len(y_validation)),
-        "test_samples": int(len(y_test)),
+        "dataset_root": str(DATASET_ROOT.resolve()),
+        "train_samples": int(len(train_labels)),
+        "validation_samples": int(len(validation_labels)),
+        "test_samples": int(len(test_labels)),
         "validation_accuracy": round(float(validation_accuracy), 4),
         "test_accuracy": round(float(test_accuracy), 4),
         "classes": ALPHABET,
